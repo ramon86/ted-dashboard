@@ -10,7 +10,8 @@ import {
 } from "@ted/shared";
 import { transaction } from "./db";
 import { getProvider, type Provider } from "./providers";
-import { milestones } from "./milestones";
+import { loadMilestones, MilestoneDataError } from "./milestones";
+import { mergeFullDayAbsences } from "./absences";
 
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -68,6 +69,15 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     if (!dt.isValid || dt.toFormat("yyyy-MM-dd'T'HH:mm") !== `${date}T${time}`) throw new HttpError(400, "Invalid local time for the configured timezone.");
     return dt;
   }
+  function absenceTimes(data: z.infer<typeof availabilityProposalSchema>) {
+    const startDate = validDate(data.date), endDate = validDate(data.endDate ?? data.date);
+    if (endDate < startDate) throw new HttpError(400, "Absence end date must not be before its start date.");
+    const start = data.startTime ? timeFor(startDate, data.startTime) : null;
+    const end = data.endTime ? timeFor(endDate, data.endTime) : DateTime.fromISO(endDate, { zone: options.timezone }).endOf("day");
+    const effectiveStart = start ?? DateTime.fromISO(startDate, { zone: options.timezone }).startOf("day");
+    if (end <= effectiveStart) throw new HttpError(400, "End time must be after start time.");
+    return { startDate, endDate, start, end };
+  }
   function sourceRange(startDate: string, endDate: string): Sources {
     validDate(startDate); validDate(endDate);
     if (startDate > endDate) throw new HttpError(400, "Start date must not be after end date.");
@@ -117,9 +127,31 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     const { version, ...task } = input;
     res.json(transaction(db, () => saveTask(task, req.params.id, version)));
   });
+  app.delete("/api/tasks/:id", (req, res) => {
+    transaction(db, () => {
+      getTask(req.params.id);
+      db.prepare("DELETE FROM proposals WHERE json_extract(data, '$.kind') = 'task' AND json_extract(data, '$.taskId') = ?").run(req.params.id);
+      db.prepare("DELETE FROM activity WHERE taskId = ?").run(req.params.id);
+      db.prepare("DELETE FROM tasks WHERE id = ?").run(req.params.id);
+    });
+    res.json({ ok: true });
+  });
 
   app.get("/api/transcripts", (_req, res) => res.json(db.prepare("SELECT * FROM transcripts ORDER BY createdAt DESC").all()));
   app.get("/api/proposals", (_req, res) => res.json((db.prepare("SELECT * FROM proposals ORDER BY createdAt DESC").all() as unknown as ProposalRow[]).map(readProposal)));
+  app.delete("/api/transcripts/:id", (req, res) => {
+    transaction(db, () => {
+      if (!db.prepare("SELECT id FROM transcripts WHERE id = ?").get(req.params.id)) throw new HttpError(404, "Transcript not found.");
+      db.prepare("DELETE FROM proposals WHERE transcriptId = ?").run(req.params.id);
+      db.prepare("DELETE FROM availability WHERE transcriptId = ?").run(req.params.id);
+      db.prepare("DELETE FROM transcripts WHERE id = ?").run(req.params.id);
+    });
+    res.json({ ok: true });
+  });
+  app.delete("/api/proposals/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM proposals WHERE id = ?").run(req.params.id).changes) throw new HttpError(404, "Proposal not found.");
+    res.json({ ok: true });
+  });
   app.post("/api/transcripts", async (req, res) => {
     const input = z.object({ text: z.string().trim().min(1).max(500000), meetingDate: dateSchema, mode: modeSchema }).strict().parse(req.body);
     validDate(input.meetingDate);
@@ -127,29 +159,39 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     db.prepare("INSERT INTO transcripts VALUES (?, ?, ?, ?, ?, NULL)").run(id, input.meetingDate, input.text, input.mode, now());
     try {
       const tasks = db.prepare("SELECT * FROM tasks ORDER BY updatedAt DESC").all() as unknown as Task[];
-      const result = z.array(proposalDataSchema).max(100).safeParse(await provider(input.mode).proposals(input.text, input.meetingDate, tasks));
+      const members = db.prepare("SELECT id, name FROM members ORDER BY name COLLATE NOCASE, id").all() as unknown as Pick<Member, "id" | "name">[];
+      const result = z.array(proposalDataSchema).max(100).safeParse(await provider(input.mode).proposals(input.text, input.meetingDate, tasks, members));
       if (!result.success) throw new Error("Provider returned invalid proposal data; no proposals were created.");
-      const proposals = result.data;
+      const absenceRecords = result.data.filter(data => data.kind === "availability").map(data => {
+        absenceTimes(data);
+        return { id: randomUUID(), transcriptId: id, data };
+      });
+      const proposals = [
+        ...result.data.filter(data => data.kind === "task"),
+        ...mergeFullDayAbsences(absenceRecords).map(record => record.data),
+      ];
       transaction(db, () => {
+        if (!db.prepare("SELECT id FROM transcripts WHERE id = ?").get(id)) throw new HttpError(409, "Transcript was deleted during processing.");
         for (const data of proposals) {
           let version: number | null = null;
           if (data.kind === "task") {
+            if (data.suggestedOwnerId && !members.some(member => member.id === data.suggestedOwnerId)) {
+              throw new Error("Provider suggested an unknown task owner; no proposals were created.");
+            }
             if (data.action === "create" && data.taskId !== null) throw new Error("Provider returned an invalid create proposal.");
             if (data.action !== "create") {
               const task = tasks.find(item => item.id === data.taskId);
               if (!task) throw new Error("Provider referenced a task that does not exist.");
+              if (!db.prepare("SELECT id FROM tasks WHERE id = ?").get(task.id)) throw new Error("A referenced task was deleted during processing; no proposals were created.");
               version = task.version;
             }
-          } else {
-            validDate(data.date);
-            if (data.startTime) timeFor(data.date, data.startTime);
-            if (data.endTime) timeFor(data.date, data.endTime);
           }
           db.prepare("INSERT INTO proposals VALUES (?, ?, ?, ?, 'pending', ?)").run(randomUUID(), id, JSON.stringify(data), version, now());
         }
       });
       res.status(201).json({ id, proposalCount: proposals.length });
     } catch (error) {
+      if (!db.prepare("SELECT id FROM transcripts WHERE id = ?").get(id)) throw new HttpError(409, "Transcript was deleted during processing.");
       const message = error instanceof Error ? error.message : "Transcript processing failed.";
       db.prepare("UPDATE transcripts SET processingError=? WHERE id=?").run(message, id);
       throw new HttpError(502, `Transcript saved, but processing failed: ${message}`);
@@ -164,7 +206,7 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
       if (proposal.state !== "pending") throw new HttpError(409, "Proposal has already been reviewed.");
       if (input.decision === "approve") {
         if (proposal.data.kind === "task") {
-          if (input.availability) throw new HttpError(400, "Availability details do not apply to a task.");
+          if (input.availability) throw new HttpError(400, "Absence details do not apply to a task.");
           const data = proposal.data;
           if (data.action === "create") {
             if (!input.ownerId) throw new HttpError(400, "Select a task owner before approving.");
@@ -179,14 +221,11 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
             saveTask(next, data.taskId, proposal.taskVersion);
           }
         } else {
-          if (input.ownerId) throw new HttpError(400, "Task owner does not apply to availability.");
+          if (input.ownerId) throw new HttpError(400, "Task owner does not apply to an absence.");
           const data = input.availability ?? proposal.data;
-          validDate(data.date);
-          const start = data.startTime ? timeFor(data.date, data.startTime) : null;
-          const end = data.endTime ? timeFor(data.date, data.endTime) : DateTime.fromISO(data.date, { zone: options.timezone }).endOf("day");
-          if (start && end <= start) throw new HttpError(400, "End time must be after start time.");
-          db.prepare("INSERT INTO availability VALUES (?, ?, ?, ?, ?, ?)")
-            .run(randomUUID(), data.person, start?.toUTC().toISO() ?? null, end.toUTC().toISO(), options.timezone, proposal.transcriptId);
+          const { startDate, endDate, start, end } = absenceTimes(data);
+          db.prepare("INSERT INTO availability (id, person, startsAt, endsAt, timezone, transcriptId, startDate, endDate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .run(randomUUID(), data.person, start?.toUTC().toISO() ?? null, end.toUTC().toISO(), options.timezone, proposal.transcriptId, startDate, endDate);
         }
       }
       db.prepare("UPDATE proposals SET state=? WHERE id=?").run(input.decision === "approve" ? "approved" : "rejected", proposal.id);
@@ -194,7 +233,17 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     res.json({ ok: true });
   });
   app.get("/api/availability", (_req, res) => res.json(db.prepare("SELECT * FROM availability WHERE endsAt >= ? ORDER BY endsAt").all(now()) as unknown as Availability[]));
-  app.get("/api/milestones", (_req, res) => res.json(milestones));
+  app.delete("/api/availability/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM availability WHERE id=?").run(req.params.id).changes) throw new HttpError(404, "Absence not found.");
+    res.json({ ok: true });
+  });
+  app.get("/api/milestones", (_req, res) => {
+    try { res.json(loadMilestones()); }
+    catch (error) {
+      if (error instanceof MilestoneDataError) throw new HttpError(503, error.message);
+      throw error;
+    }
+  });
   app.get("/api/sources", (req, res) => {
     const { startDate, endDate } = z.object({ startDate: dateSchema, endDate: dateSchema }).parse(req.query);
     res.json(sourceRange(startDate, endDate));
@@ -212,6 +261,10 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     try { content = await provider(input.mode).summary(sources, input.startDate, input.endDate); }
     catch (error) { throw new HttpError(502, error instanceof Error ? error.message : "Summary generation failed."); }
     if (!content.trim() || content.length > 20000) throw new HttpError(502, "Provider returned an empty or oversized summary.");
+    const currentSources = sourceRange(input.startDate, input.endDate);
+    if (!sameIds(input.transcriptIds, currentSources.transcripts.map(t => t.id)) || !sameIds(input.activityIds, currentSources.activities.map(a => a.id))) {
+      throw new HttpError(409, "Sources changed during generation. Preview the date range again.");
+    }
     const id = randomUUID(), timestamp = now();
     db.prepare("INSERT INTO summaries VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)")
       .run(id, input.startDate, input.endDate, input.mode, content, JSON.stringify(sources.transcripts.map(t => t.id)), JSON.stringify(sources.activities.map(a => a.id)), timestamp, timestamp);
@@ -222,6 +275,10 @@ export function createApp(db: DatabaseSync, options: { timezone: string; provide
     requireSummary(req.params.id);
     db.prepare("UPDATE summaries SET content=?, state=?, updatedAt=? WHERE id=?").run(input.content, input.state, now(), req.params.id);
     res.json(requireSummary(req.params.id));
+  });
+  app.delete("/api/summaries/:id", (req, res) => {
+    if (!db.prepare("DELETE FROM summaries WHERE id = ?").run(req.params.id).changes) throw new HttpError(404, "Summary not found.");
+    res.json({ ok: true });
   });
   app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (error instanceof ZodError) { res.status(400).json({ error: `Invalid input: ${error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ")}` }); return; }

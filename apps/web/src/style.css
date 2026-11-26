@@ -31,7 +31,7 @@ small { font-size: 12px; }
 .shell { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }
 .sidebar { background: #fff; border-right: 1px solid #d5d5d5; display: flex; flex-direction: column; padding: 24px 12px; position: sticky; top: 0; height: 100vh; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 32px; }
-.brand-mark { background: #000061; color: #fff; width: 36px; height: 36px; border-radius: 4px; display: grid; place-items: center; font-size: 20px; font-weight: 700; }
+.brand-mark { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }
 .brand strong, .brand span { display: block; }
 .brand strong { font-size: 17px; line-height: 1; }
 .brand span { font-size: 12px; color: #555; margin-top: 5px; }
@@ -99,8 +99,15 @@ button.stat:active { background: #e8e8f2; }
 .milestone-grid h3 { margin: 16px 0 20px; }
 .progress-label { display: flex; justify-content: space-between; font-size: 12px; color: #555; }
 .progress-label strong { color: #242424; }
-.progress { height: 6px; border-radius: 3px; background: #ddd; margin-top: 8px; overflow: hidden; }
-.progress span { display: block; background: #000061; height: 100%; }
+.progress { display: flex; height: 12px; border-radius: 3px; background: #ddd; margin-top: 8px; overflow: hidden; }
+.progress span { display: block; height: 100%; }
+.state-new { background: #999; }
+.state-active { background: #2463b8; }
+.state-resolved { background: #8064a2; }
+.state-closed { background: #28774a; }
+.state-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; list-style: none; margin: 10px 0; padding: 0; font-size: 12px; color: #555; }
+.state-legend li { display: flex; align-items: center; gap: 5px; }
+.state-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .milestone-grid .muted { font-size: 12px; margin: 8px 0; }
 .summary-preview, .history { margin-top: 16px; }
 .meta { font-size: 12px; color: #555; }
@@ -134,7 +141,7 @@ textarea { resize: vertical; min-height: 80px; line-height: 1.5; }
 .field-row { display: flex; gap: 10px; }
 .field-row label { flex: 1; min-width: 0; }
 .primary, .secondary { border-radius: 4px; font-size: 13px; font-weight: 700; padding: 8px 12px; }
-.primary { background: #fa6400; border: 1px solid #fa6400; color: #1c1c1c; }
+.primary { background: #fa6400; border: 1px solid #fa6400; color: #fff; }
 .primary:hover:not(:disabled) { background: #e75b00; border-color: #c95000; }
 .primary:active:not(:disabled) { background: #c95000; border-color: #a84200; }
 .primary span { margin-left: 12px; }

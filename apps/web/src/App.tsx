@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { milestoneProgress, visibleAvailability } from "@ted/shared";
 import type { Activity, Availability, Member, Milestone, Mode, Proposal, Sources, SprintSummary, Task, TaskInput, Transcript } from "@ted/shared";
 import { Markdown } from "./Markdown";
+import teamLogo from "./ted-logo.jpg";
 
 type Tab = "overview" | "tasks" | "members" | "meetings" | "sprints";
-type Data = { tasks: Task[]; members: Member[]; transcripts: Transcript[]; proposals: Proposal[]; availability: Availability[]; milestones: Milestone[]; summaries: SprintSummary[]; timezone: string };
-const emptyData: Data = { tasks: [], members: [], transcripts: [], proposals: [], availability: [], milestones: [], summaries: [], timezone: "UTC" };
+type Data = { tasks: Task[]; members: Member[]; transcripts: Transcript[]; proposals: Proposal[]; availability: Availability[]; milestones: Milestone[]; milestoneError: string | null; summaries: SprintSummary[]; timezone: string };
+const emptyData: Data = { tasks: [], members: [], transcripts: [], proposals: [], availability: [], milestones: [], milestoneError: null, summaries: [], timezone: "UTC" };
 
 async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
@@ -36,7 +37,7 @@ function ModeSelect({ value, onChange }: { value: Mode; onChange: (value: Mode) 
 function modeLabel(mode: Mode): string { return mode === "genai" ? "GenAI" : "Mock"; }
 function Disclosure({ mode, kind }: { mode: Mode; kind: "transcript" | "summary" }) {
   return mode === "genai"
-    ? <p className="notice warning">Submitting sends {kind === "transcript" ? "the transcript and current task details" : "the selected transcripts and task activity"} to an external GenAI provider. This may incur charges. Check for sensitive information first.</p>
+    ? <p className="notice warning">Submitting sends {kind === "transcript" ? "the transcript, current task details, and team member names and IDs" : "the selected transcripts and task activity"} to an external GenAI provider. This may incur charges. Check for sensitive information first.</p>
     : <p className="notice">Mock mode generates synthetic examples. It does not interpret your {kind === "transcript" ? "transcript" : "sources"}.</p>;
 }
 function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
@@ -46,17 +47,18 @@ function Card({ children, className = "" }: { children: React.ReactNode; classNa
 export function App() {
   const [data, setData] = useState<Data>(emptyData);
   const [tab, setTab] = useState<Tab>("overview");
+  const [openedTaskId, setOpenedTaskId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const refresh = useCallback(async () => {
-    const [tasks, members, transcripts, proposals, availability, milestones, summaries, config] = await Promise.all([
+    const [tasks, members, transcripts, proposals, availability, milestoneResult, summaries, config] = await Promise.all([
       request<Task[]>("/tasks"), request<Member[]>("/members"), request<Transcript[]>("/transcripts"), request<Proposal[]>("/proposals"),
-      request<Availability[]>("/availability"), request<Milestone[]>("/milestones"), request<SprintSummary[]>("/summaries"),
+      request<Availability[]>("/availability"), request<Milestone[]>("/milestones").then(milestones => ({ milestones, error: null })).catch(error => ({ milestones: [] as Milestone[], error: error instanceof Error ? error.message : "Could not load milestones." })), request<SprintSummary[]>("/summaries"),
       request<{ timezone: string }>("/config"),
     ]);
-    setData({ tasks, members, transcripts, proposals, availability, milestones, summaries, timezone: config.timezone });
+    setData({ tasks, members, transcripts, proposals, availability, milestones: milestoneResult.milestones, milestoneError: milestoneResult.error, summaries, timezone: config.timezone });
   }, []);
   useEffect(() => { refresh().catch(e => setError(e instanceof Error ? e.message : "Could not load dashboard.")).finally(() => setLoading(false)); }, [refresh]);
   async function action(fn: () => Promise<unknown>, success: string): Promise<boolean> {
@@ -70,6 +72,8 @@ export function App() {
   }
   const pending = data.proposals.filter(p => p.state === "pending").length;
   const open = data.tasks.filter(t => t.status === "open").length;
+  function navigate(next: Tab) { setOpenedTaskId(null); setTab(next); }
+  function openTask(id: string) { setOpenedTaskId(id); setTab("tasks"); }
   const headings: Record<Tab, [string, string]> = {
     overview: ["Your team's work, in one place.", "A little clarity for everything outside the backlog."],
     tasks: ["Team tasks", "The work you're tracking outside Azure DevOps."],
@@ -79,11 +83,11 @@ export function App() {
   };
   return <div className="shell">
     <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">T</div><div><strong>TED</strong><span>team dashboard</span></div></div>
+      <div className="brand"><img className="brand-mark" src={teamLogo} alt="" /><div><strong>TED</strong><span>team dashboard</span></div></div>
       <div className="nav-label">WORKSPACE</div>
       <nav aria-label="Main navigation">
         {([["overview", "◫", "Overview"], ["tasks", "✓", "Team tasks"], ["members", "♙", "Team members"], ["meetings", "▤", "Meeting review"], ["sprints", "◷", "Sprint summaries"]] as const).map(([id, icon, label]) =>
-          <button key={id} className={tab === id ? "nav-item active" : "nav-item"} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}>
+          <button key={id} className={tab === id ? "nav-item active" : "nav-item"} onClick={() => navigate(id)} aria-current={tab === id ? "page" : undefined}>
             <span className="nav-icon" aria-hidden="true">{icon}</span>{label}{id === "meetings" && pending > 0 && <span className="nav-count">{pending}</span>}
           </button>)}
       </nav>
@@ -96,8 +100,8 @@ export function App() {
         {error && <div role="alert" className="alert error">{error}<button onClick={() => setError("")} aria-label="Dismiss error">×</button></div>}
         {notice && <div role="status" className="alert success">{notice}<button onClick={() => setNotice("")} aria-label="Dismiss message">×</button></div>}
         {loading ? <Card>Loading dashboard…</Card> : <>
-          {tab === "overview" && <Overview data={data} open={open} pending={pending} navigate={setTab} />}
-          {tab === "tasks" && <Tasks tasks={data.tasks} members={data.members} action={action} busy={busy} navigate={setTab} />}
+          {tab === "overview" && <Overview data={data} open={open} pending={pending} navigate={navigate} openTask={openTask} action={action} busy={busy} />}
+          {tab === "tasks" && <Tasks tasks={data.tasks} members={data.members} action={action} busy={busy} navigate={navigate} initialTaskId={openedTaskId} />}
           {tab === "members" && <Members members={data.members} tasks={data.tasks} action={action} busy={busy} />}
           {tab === "meetings" && <Meetings data={data} action={action} busy={busy} />}
           {tab === "sprints" && <Sprints data={data} action={action} busy={busy} reportError={setError} />}
@@ -107,7 +111,7 @@ export function App() {
   </div>;
 }
 
-function Overview({ data, open, pending, navigate }: { data: Data; open: number; pending: number; navigate: (tab: Tab) => void }) {
+function Overview({ data, open, pending, navigate, openTask, action, busy }: { data: Data; open: number; pending: number; navigate: (tab: Tab) => void; openTask: (id: string) => void; action: Action; busy: boolean }) {
   const [clock, setClock] = useState(Date.now);
   const availability = visibleAvailability(data.availability, clock);
   useEffect(() => {
@@ -121,19 +125,20 @@ function Overview({ data, open, pending, navigate }: { data: Data; open: number;
     <div className="stats">
       <button className="stat" onClick={() => navigate("tasks")}><span className="stat-icon mint">✓</span><span><small>OPEN TASKS</small><strong>{open}</strong><em>Across the team</em></span><b>↗</b></button>
       <button className="stat" onClick={() => navigate("meetings")}><span className="stat-icon peach">▤</span><span><small>NEEDS REVIEW</small><strong>{pending}</strong><em>Meeting proposals</em></span><b>↗</b></button>
-      <div className="stat"><span className="stat-icon lavender">◷</span><span><small>AVAILABILITY</small><strong>{availability.length}</strong><em>Current & upcoming</em></span></div>
+      <div className="stat"><span className="stat-icon lavender">◷</span><span><small>ABSENCE NOTICES</small><strong>{availability.length}</strong><em>Current & upcoming</em></span></div>
     </div>
     <div className="grid overview-grid">
       <Card><div className="section-head"><div><p className="eyebrow">KEEP MOVING</p><h2>Open team tasks</h2></div><button className="text-button" onClick={() => navigate("tasks")}>View all →</button></div>
-        {data.tasks.filter(t => t.status === "open").slice(0, 5).map(task => <div className="simple-row" key={task.id}><span className="check-circle" /><div className="grow"><strong>{task.title}</strong><small>Owner: {ownerName(task.ownerId, data.members)}</small>{task.description && <Markdown text={task.description} />}</div><span className="tag">Open</span></div>)}
+        {data.tasks.filter(t => t.status === "open").slice(0, 5).map(task => <div className="simple-row" key={task.id}><span className="check-circle" /><div className="grow"><strong>{task.title}</strong><small>Owner: {ownerName(task.ownerId, data.members)}</small>{task.description && <Markdown text={task.description} />}</div><button className="secondary small" aria-label={`Open task ${task.title}`} onClick={() => openTask(task.id)}>Open</button></div>)}
         {!open && <Empty text="No open tasks yet. Add one to get started." />}
       </Card>
-      <Card><div className="section-head"><div><p className="eyebrow">GOOD TO KNOW</p><h2>Team availability</h2></div><span className="round-icon">◷</span></div>
-        {availability.map(item => <div className="availability-row" key={item.id}><span className="avatar">{item.person.slice(0, 1).toUpperCase()}</span><div><strong>{item.person}</strong><small>{item.startsAt ? `${formatTime(item.startsAt, item.timezone)} – ` : "Until "}{formatTime(item.endsAt, item.timezone)}</small><small>{item.timezone}</small></div></div>)}
-        {!availability.length && <Empty text="No upcoming availability notices." />}
+      <Card><div className="section-head"><div><p className="eyebrow">GOOD TO KNOW</p><h2>Team absences</h2></div><span className="round-icon">◷</span></div>
+        {availability.map(item => <AbsenceNotice key={item.id} item={item} action={action} busy={busy} />)}
+        {!availability.length && <Empty text="No current or upcoming absences recorded." />}
       </Card>
     </div>
-    <div className="section-title"><div><p className="eyebrow">THE BIGGER PICTURE</p><h2>Quarterly milestones</h2></div><span className="tag purple">MOCK AZURE DEVOPS DATA</span></div>
+    <div className="section-title"><div><p className="eyebrow">THE BIGGER PICTURE</p><h2>Quarterly milestones</h2></div><span className="tag purple">IMPORTED SNAPSHOT</span></div>
+    {data.milestoneError ? <p className="alert error" role="alert">{data.milestoneError}</p> : !data.milestones.length && <Empty text="No milestones in the imported snapshot." />}
     <div className="milestone-grid">{data.milestones.map(milestone => <MilestoneCard key={milestone.id} milestone={milestone} />)}</div>
     <Card className="summary-preview"><div className="section-head"><div><p className="eyebrow">LOOKING BACK</p><h2>Latest sprint summary</h2></div><button className="text-button" onClick={() => navigate("sprints")}>View summaries →</button></div>
       {published.length ? <><div className="meta">{published[0].startDate} – {published[0].endDate} · {modeLabel(published[0].mode)}</div><Markdown text={published[0].content} /></> : <Empty text="No published sprint summary yet." />}
@@ -141,12 +146,25 @@ function Overview({ data, open, pending, navigate }: { data: Data; open: number;
   </>;
 }
 
-function MilestoneCard({ milestone }: { milestone: Milestone }) {
-  const { completed, percent } = milestoneProgress(milestone);
+export function MilestoneCard({ milestone }: { milestone: Milestone }) {
+  const { total, segments } = milestoneProgress(milestone);
   return <Card><div className="milestone-top"><span className="tag purple">{milestone.quarter}</span><span className="round-icon">↗</span></div><h3>{milestone.title}</h3>
-    {percent === null ? <p className="muted">No linked work items</p> : <><div className="progress-label"><span>Progress</span><strong>{percent}%</strong></div><div className="progress" role="progressbar" aria-label={`${milestone.title} progress`} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${percent}%` }} /></div><p className="muted">{completed} of {milestone.items.length} work items complete</p></>}
-    <details><summary>Linked work items</summary>{milestone.items.map(item => <p className="muted" key={item.id}>{item.completed ? "✓" : "○"} {item.id} · {item.title}</p>)}</details>
+    {!total ? <p className="muted">No linked PBIs</p> : <><div className="progress-label"><span>PBI states</span><strong>{total} PBIs</strong></div><div className="progress" role="img" aria-label={`${milestone.title}: ${segments.map(segment => `${segment.state}: ${segment.count}`).join(", ")}`}>
+      {segments.filter(segment => segment.count > 0).map(segment => <span key={segment.state} className={`state-${segment.state.toLowerCase()}`} style={{ width: `${segment.percent}%` }} title={`${segment.state}: ${segment.count} (${segment.percent.toFixed(1)}%)`} />)}
+    </div><ul className="state-legend">{segments.map(segment => <li key={segment.state}><span className={`state-swatch state-${segment.state.toLowerCase()}`} aria-hidden="true" />{segment.state}: {segment.count}</li>)}</ul></>}
+    <details><summary>Linked PBIs</summary>{milestone.items.map(item => <p className="muted" key={item.id}>{item.state === "Closed" ? "✓" : "○"} {item.id} · {item.title} · {item.state}</p>)}</details>
   </Card>;
+}
+export function AbsenceNotice({ item, action, busy }: { item: Availability; action: Action; busy: boolean }) {
+  const formatDate = (date: string) => new Intl.DateTimeFormat(undefined, { timeZone: "UTC", dateStyle: "medium" }).format(new Date(`${date}T00:00:00Z`));
+  const lastTime = new Intl.DateTimeFormat("en-GB", { timeZone: item.timezone, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date(item.endsAt));
+  const start = item.startsAt ? formatTime(item.startsAt, item.timezone) : formatDate(item.startDate);
+  const end = lastTime === "23:59:59" ? formatDate(item.endDate) : formatTime(item.endsAt, item.timezone);
+  const remove = () => {
+    if (!window.confirm(`Permanently delete the absence for ${item.person} (${item.startDate} to ${item.endDate})? The transcript and review history will remain.`)) return;
+    void action(() => request(`/availability/${item.id}`, "DELETE"), "Absence deleted.");
+  };
+  return <div className="availability-row"><span className="avatar">{item.person.slice(0, 1).toUpperCase()}</span><div className="grow"><strong>{item.person}</strong><small>Unavailable {start}{start !== end && ` – ${end}`}</small><small>{item.timezone}</small></div><button className="text-button" disabled={busy} aria-label={`Delete absence for ${item.person} ${item.startDate} to ${item.endDate}`} onClick={remove}>Delete</button></div>;
 }
 function Empty({ text }: { text: string }) { return <p className="empty">{text}</p>; }
 
@@ -157,11 +175,14 @@ function ownerName(id: string | null, members: Member[]): string {
 function OwnerSelect({ members, value, onChange }: { members: Member[]; value: string; onChange: (value: string) => void }) {
   return <label>Owner<select required value={value} onChange={event => onChange(event.target.value)}><option value="">Select a team member</option>{members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>;
 }
-function Tasks({ tasks, members, action, busy, navigate }: { tasks: Task[]; members: Member[]; action: Action; busy: boolean; navigate: (tab: Tab) => void }) {
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [ownerId, setOwnerId] = useState("");
-  const [editing, setEditing] = useState<Task | null>(null);
+function Tasks({ tasks, members, action, busy, navigate, initialTaskId }: { tasks: Task[]; members: Member[]; action: Action; busy: boolean; navigate: (tab: Tab) => void; initialTaskId: string | null }) {
+  const initialTask = tasks.find(task => task.id === initialTaskId);
+  const [title, setTitle] = useState(initialTask?.title ?? "");
+  const [description, setDescription] = useState(initialTask?.description ?? "");
+  const [ownerId, setOwnerId] = useState(initialTask?.ownerId ?? "");
+  const [editing, setEditing] = useState<Task | null>(initialTask ?? null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (initialTaskId !== null) titleRef.current?.focus(); }, [initialTaskId]);
   async function submit(event: FormEvent) {
     event.preventDefault();
     const input: TaskInput = { title, description, status: editing?.status ?? "open", ownerId };
@@ -174,14 +195,19 @@ function Tasks({ tasks, members, action, busy, navigate }: { tasks: Task[]; memb
     if (!task.ownerId) return;
     await action(() => request(`/tasks/${task.id}`, "PUT", { title: task.title, description: task.description, ownerId: task.ownerId, status: task.status === "open" ? "closed" : "open", version: task.version }), task.status === "open" ? "Task closed." : "Task reopened.");
   }
+  async function remove(task: Task) {
+    if (!window.confirm(`Permanently delete "${task.title}"? Its task activity and review proposals targeting it will also be deleted. Transcripts and summaries may still mention it.`)) return;
+    const ok = await action(() => request(`/tasks/${task.id}`, "DELETE"), "Task deleted.");
+    if (ok && editing?.id === task.id) { setTitle(""); setDescription(""); setOwnerId(""); setEditing(null); }
+  }
   return <div className="grid task-grid">
     <Card><div className="section-head"><div><p className="eyebrow">YOUR WORK</p><h2>Tasks</h2></div><span className="tag">{tasks.filter(t => t.status === "open").length} open</span></div>
       {!tasks.length && <Empty text="No tasks yet. Add a task to get started." />}
       {(["open", "closed"] as const).map(status => <div key={status}>{tasks.some(t => t.status === status) && <h3 className="list-heading">{status === "open" ? "Open" : "Closed"}</h3>}
-        {tasks.filter(t => t.status === status).map(task => <div className="task-row" key={task.id}><span className={status === "closed" ? "check-circle checked" : "check-circle"}>{status === "closed" ? "✓" : ""}</span><div className="grow"><strong>{task.title}</strong><small>Owner: {ownerName(task.ownerId, members)}{!task.ownerId && " — edit to assign an owner"}</small>{task.description && <Markdown text={task.description} />}</div><div className="row-actions"><button className="text-button" disabled={busy} onClick={() => edit(task)}>Edit</button><button className="text-button" disabled={busy || !task.ownerId} onClick={() => void toggle(task)}>{status === "open" ? "Close" : "Reopen"}</button></div></div>)}
+        {tasks.filter(t => t.status === status).map(task => <div className="task-row" key={task.id}><span className={status === "closed" ? "check-circle checked" : "check-circle"}>{status === "closed" ? "✓" : ""}</span><div className="grow"><strong>{task.title}</strong><small>Owner: {ownerName(task.ownerId, members)}{!task.ownerId && " — edit to assign an owner"}</small>{task.description && <Markdown text={task.description} />}</div><div className="row-actions"><button className="text-button" disabled={busy} onClick={() => edit(task)}>Edit</button><button className="text-button" disabled={busy || !task.ownerId} onClick={() => void toggle(task)}>{status === "open" ? "Close" : "Reopen"}</button><button className="text-button" disabled={busy} aria-label={`Delete task ${task.title}`} onClick={() => void remove(task)}>Delete</button></div></div>)}
       </div>)}
     </Card>
-    <Card><p className="eyebrow">ADD THE DETAILS</p><h2>{editing ? "Edit task" : "New task"}</h2>{!members.length && <p className="notice">Add a <button className="text-button" onClick={() => navigate("members")}>team member</button> before assigning a task.</p>}<form onSubmit={submit}><label>Title<input required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} placeholder="What needs to be done?" /></label><label>Description <span className="optional">optional</span><textarea maxLength={4000} value={description} onChange={e => setDescription(e.target.value)} placeholder="Add a little context..." /></label><OwnerSelect members={members} value={ownerId} onChange={setOwnerId} /><div className="button-row"><button className="primary" disabled={busy || !members.length}>{editing ? "Save changes" : "Add task"} <span>→</span></button>{editing && <button type="button" className="secondary" onClick={() => { setEditing(null); setTitle(""); setDescription(""); setOwnerId(""); }}>Cancel</button>}</div></form></Card>
+    <Card><p className="eyebrow">ADD THE DETAILS</p><h2>{editing ? "Edit task" : "New task"}</h2>{!members.length && <p className="notice">Add a <button className="text-button" onClick={() => navigate("members")}>team member</button> before assigning a task.</p>}<form onSubmit={submit}><label>Title<input ref={titleRef} required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} placeholder="What needs to be done?" /></label><label>Description <span className="optional">optional</span><textarea maxLength={4000} value={description} onChange={e => setDescription(e.target.value)} placeholder="Add a little context..." /></label><OwnerSelect members={members} value={ownerId} onChange={setOwnerId} /><div className="button-row"><button className="primary" disabled={busy || !members.length}>{editing ? "Save changes" : "Add task"} <span>→</span></button>{editing && <button type="button" className="secondary" onClick={() => { setEditing(null); setTitle(""); setDescription(""); setOwnerId(""); }}>Cancel</button>}</div></form></Card>
   </div>;
 }
 
@@ -220,6 +246,10 @@ function Members({ members, tasks, action, busy }: { members: Member[]; tasks: T
       const ok = await action(() => request("/transcripts", "POST", { text, meetingDate: date, mode }), "Transcript saved. Review the proposals below.");
       if (ok) setText("");
     }
+    async function removeTranscript(item: Transcript) {
+      if (!window.confirm(`Permanently delete the transcript for ${item.meetingDate}? Its review proposals and absence notices will also be deleted. Tasks and summaries remain and may contain information from it.`)) return;
+      await action(() => request(`/transcripts/${item.id}`, "DELETE"), "Transcript deleted.");
+    }
     const pending = data.proposals.filter(item => item.state === "pending");
     return <>
       <div className="grid meeting-grid">
@@ -229,6 +259,7 @@ function Members({ members, tasks, action, busy }: { members: Member[]; tasks: T
             <ModeSelect value={mode} onChange={setMode} /><Disclosure mode={mode} kind="transcript" />
             <p className="privacy-note">The complete transcript is retained in the local database, including any personal details.</p>
             {mode === "genai" && <details><summary>Current task context sent to GenAI ({data.tasks.length})</summary>{data.tasks.map(task => <div className="muted" key={task.id}><p>{task.id} · {task.status} · {task.title} · owner ID: {task.ownerId ?? "unassigned"}</p>{task.description && <Markdown text={task.description} />}</div>)}</details>}
+            {mode === "genai" && <details><summary>Team members sent to GenAI ({data.members.length})</summary>{data.members.map(member => <p className="muted" key={member.id}>{member.name} · {member.id}</p>)}</details>}
             <button className="primary" disabled={busy}>Save and process <span>→</span></button>
           </form>
         </Card>
@@ -243,32 +274,42 @@ function Members({ members, tasks, action, busy }: { members: Member[]; tasks: T
           {item.processingError && <p className="error-text">{item.processingError}</p>}
           <Markdown text={item.text} />
           <details><summary>View original transcript text</summary><p className="preserve">{item.text}</p></details>
-          <p className="muted">Review history: {data.proposals.filter(p => p.transcriptId === item.id).map(p => `${p.data.kind}: ${p.state}`).join(", ") || "No proposals"}</p>
+          <p className="muted">Review history: {data.proposals.filter(p => p.transcriptId === item.id).map(p => `${p.data.kind === "availability" ? "absence" : "task"}: ${p.state}`).join(", ") || "No proposals"}</p>
+          <button className="secondary small" disabled={busy} aria-label={`Delete transcript ${item.meetingDate} ${item.id.slice(0, 8)}`} onClick={() => void removeTranscript(item)}>Delete transcript</button>
         </details>)}
       </Card>
     </>;
   }
 
-  function ProposalReview({ proposal, tasks, members, timezone, action, busy }: { proposal: Proposal; tasks: Task[]; members: Member[]; timezone: string; action: Action; busy: boolean }) {
+  export function ProposalReview({ proposal, tasks, members, timezone, action, busy }: { proposal: Proposal; tasks: Task[]; members: Member[]; timezone: string; action: Action; busy: boolean }) {
     const initial = proposal.data.kind === "availability" ? proposal.data : null;
     const taskId = proposal.data.kind === "task" ? proposal.data.taskId : null;
     const target = tasks.find(task => task.id === taskId);
-    const [ownerId, setOwnerId] = useState(target?.ownerId ?? "");
+    const suggestedOwnerId = proposal.data.kind === "task" ? proposal.data.suggestedOwnerId : null;
+    const suggestedOwner = members.find(member => member.id === suggestedOwnerId);
+    const [ownerId, setOwnerId] = useState(suggestedOwner?.id ?? target?.ownerId ?? "");
+    const validOwner = members.some(member => member.id === ownerId);
     const [person, setPerson] = useState(initial?.person ?? "");
     const [date, setDate] = useState(initial?.date ?? "");
+    const [endDate, setEndDate] = useState(initial?.endDate ?? initial?.date ?? "");
     const [startTime, setStartTime] = useState(initial?.startTime ?? "");
     const [endTime, setEndTime] = useState(initial?.endTime ?? "");
     const review = (decision: "approve" | "reject") => {
-      const availability = initial && decision === "approve" ? { kind: "availability", person, date, startTime: startTime || null, endTime: endTime || null } : undefined;
+      const availability = initial && decision === "approve" ? { kind: "availability", person, date, endDate, startTime: startTime || null, endTime: endTime || null } : undefined;
       return action(() => request(`/proposals/${proposal.id}/review`, "POST", { decision, ...(availability ? { availability } : {}), ...(proposal.data.kind === "task" && decision === "approve" ? { ownerId } : {}) }), decision === "approve" ? "Proposal approved." : "Proposal rejected.");
     };
-    return <div className="proposal"><div className="proposal-header"><span className="tag purple">{proposal.data.kind === "task" ? `TASK · ${proposal.data.action.toUpperCase()}` : "AVAILABILITY"}</span><small>Transcript {proposal.transcriptId.slice(0, 8)}</small></div>
-      {proposal.data.kind === "task" ? <><h3>{proposal.data.title}</h3>{proposal.data.description && <Markdown text={proposal.data.description} />}{proposal.data.taskId && <small className="muted">Target: {proposal.data.taskId}</small>}<OwnerSelect members={members} value={ownerId} onChange={setOwnerId} />{!members.length && <p className="notice">Add a team member before approving this task.</p>}</>
-        : <><p className="privacy-note">Review the details and remove any personal or medical reasons. Times use {timezone}.</p>
+    const remove = () => {
+      if (!window.confirm("Permanently delete this proposal? The transcript will remain.")) return;
+      void action(() => request(`/proposals/${proposal.id}`, "DELETE"), "Proposal deleted.");
+    };
+    return <div className="proposal"><div className="proposal-header"><span className="tag purple">{proposal.data.kind === "task" ? `TASK · ${proposal.data.action.toUpperCase()}` : "ABSENCE"}</span><small>Transcript {proposal.transcriptId.slice(0, 8)}</small></div>
+      {proposal.data.kind === "task" ? <><h3>{proposal.data.title}</h3>{proposal.data.description && <Markdown text={proposal.data.description} />}{proposal.data.taskId && <small className="muted">Target: {proposal.data.taskId}</small>}{suggestedOwnerId && <p className="notice">{suggestedOwner ? `Suggested owner: ${suggestedOwner.name}. Check before approving.` : "The suggested owner is no longer a team member. Choose or confirm an owner before approving."}</p>}<OwnerSelect members={members} value={validOwner ? ownerId : ""} onChange={setOwnerId} />{!members.length && <p className="notice">Add a team member before approving this task.</p>}</>
+        : <><p className="privacy-note">Review when this person is unavailable and remove any personal or medical reasons. Times use {timezone}.</p>
           <label>Person<input required maxLength={100} value={person} onChange={e => setPerson(e.target.value)} /></label>
-          <div className="field-row"><label>Date<input type="date" value={date} onChange={e => setDate(e.target.value)} /></label><label>Start <span className="optional">optional</span><input type="time" value={startTime} onChange={e => setStartTime(e.target.value)} /></label><label>End <span className="optional">optional</span><input type="time" value={endTime} onChange={e => setEndTime(e.target.value)} /></label></div>
-          <small className="muted">No end time means the end of the selected day. An unspecified start remains unspecified.</small></>}
-      <div className="button-row"><button className="primary small" disabled={busy || (initial !== null ? (!person.trim() || !date) : !ownerId)} onClick={() => void review("approve")}>Approve</button><button className="secondary small" disabled={busy} onClick={() => void review("reject")}>Reject</button></div>
+          <div className="field-row"><label>Start date<input type="date" required value={date} onChange={e => setDate(e.target.value)} /></label><label>End date<input type="date" required min={date} value={endDate} onChange={e => setEndDate(e.target.value)} /></label></div>
+          <div className="field-row"><label>Start time <span className="optional">optional</span><input type="time" value={startTime} onChange={e => setStartTime(e.target.value)} /></label><label>End time <span className="optional">optional</span><input type="time" value={endTime} onChange={e => setEndTime(e.target.value)} /></label></div>
+          <small className="muted">Dates are inclusive. Times apply to the first and last day. No end time means the end of the last day; an unspecified start remains unspecified.</small></>}
+      <div className="button-row"><button className="primary small" disabled={busy || (initial !== null ? (!person.trim() || !date || !endDate || endDate < date) : !validOwner)} onClick={() => void review("approve")}>Approve</button><button className="secondary small" disabled={busy} onClick={() => void review("reject")}>Reject</button><button className="secondary small" disabled={busy} onClick={remove}>Delete proposal</button></div>
     </div>;
   }
 
@@ -326,11 +367,15 @@ function Members({ members, tasks, action, busy }: { members: Member[]; tasks: T
   function SummaryEditor({ summary, action, busy }: { summary: SprintSummary; action: Action; busy: boolean }) {
     const [content, setContent] = useState(summary.content);
     const save = (state: "draft" | "published") => action(() => request(`/summaries/${summary.id}`, "PUT", { content, state }), state === "published" ? "Summary published." : "Draft saved.");
+    const remove = () => {
+      if (!window.confirm(`Permanently delete the ${summary.state} summary for ${summary.startDate} – ${summary.endDate}? Its source transcripts and task activity will remain.`)) return;
+      void action(() => request(`/summaries/${summary.id}`, "DELETE"), "Summary deleted.");
+    };
     return <div className="summary-editor"><div className="proposal-header"><span className="tag purple">{summary.state.toUpperCase()} · {modeLabel(summary.mode)}</span><small>{summary.startDate} – {summary.endDate}</small></div>
       <label>Summary content<textarea rows={8} value={content} maxLength={20000} onChange={e => setContent(e.target.value)} /></label>
       <div className="markdown-preview"><h3>Markdown preview</h3><Markdown text={content} /></div>
       <details><summary>Source references</summary><p className="muted">Transcripts: {summary.sourceTranscriptIds.join(", ") || "none"}</p><p className="muted">Task events: {summary.sourceActivityIds.join(", ") || "none"}</p></details>
       <p className="privacy-note">Check facts and remove personal or medical details before publishing.</p>
-      <div className="button-row"><button className="primary small" disabled={busy || !content.trim()} onClick={() => void save("published")}>{summary.state === "published" ? "Update published" : "Publish"}</button><button className="secondary small" disabled={busy || !content.trim()} onClick={() => void save("draft")}>{summary.state === "published" ? "Move to draft" : "Save draft"}</button></div>
+      <div className="button-row"><button className="primary small" disabled={busy || !content.trim()} onClick={() => void save("published")}>{summary.state === "published" ? "Update published" : "Publish"}</button><button className="secondary small" disabled={busy || !content.trim()} onClick={() => void save("draft")}>{summary.state === "published" ? "Move to draft" : "Save draft"}</button><button className="secondary small" disabled={busy} aria-label={`Delete ${summary.state} summary ${summary.startDate} to ${summary.endDate}`} onClick={remove}>Delete summary</button></div>
     </div>;
   }
